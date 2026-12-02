@@ -4,14 +4,22 @@
 # 设计原则：一步步来，每步做完立刻检查并打 ✓；失败就停在那一步，
 # 明确说清是哪一步、为什么、下一步怎么办。绝不把所有事情混在一起跑。
 #
-# 用法（二选一）：
-#   A. 按用户手册粘贴生成 /tmp/hw-install.sh 后执行：sh /tmp/hw-install.sh
-#   B. 已有源码目录时，直接：sh scripts/install-istoreos.sh
+# 用法（三选一）：
+#   A. 单入口（推荐，客户一条命令跑到底）：
+#        wget -qO /tmp/hw-install.sh https://<可信渠道>/scripts/install-istoreos.sh
+#        sh /tmp/hw-install.sh
+#      本脚本会先自取源码包解压到 /tmp，再 exec 源码目录里的本脚本，
+#      内部顺序 = 下载引导 + 下面原样的 6 步。
+#   B. 按用户手册粘贴生成 /tmp/hw-install.sh 后执行：sh /tmp/hw-install.sh
+#      （与 A 等价，同走单入口自取）
+#   C. 已有源码目录时，直接：sh scripts/install-istoreos.sh
+#      （已在源码目录内，自动跳过自取，只跑 6 步）
 set -u
 
 TARBALL="/tmp/hw.tar.gz"
 SRC_URL="https://github.com/homeward-labs/homeward/archive/refs/heads/main.tar.gz"
 MIRRORS="https://ghfast.top/ https://gh-proxy.com/"
+BOOTSTRAP_DIR="/tmp/hw-bootstrap-src"
 # 供应链：从可信渠道拿到该源码包 sha256 后设置 EXPECTED_SHA256，
 # 安装脚本会在解压前强制比对，不一致立即中止（发布侧补 checksums 后默认强制）。
 # 固定 commit/tag 需同步改 GitHub 归档顶层目录名，属发版流程改造，见 Stage 5 遗留。
@@ -41,6 +49,127 @@ COMPOSE_FILE="docker/docker-compose.istoreos.yml"
 step() { echo ""; echo "===== $1 ====="; }
 ok()   { echo "  ✓ $1"; }
 no()   { echo "  ✗ $1"; }
+
+# ---------- 单入口：安装下载引导（第 617 批并入，形成单入口） ----------
+# 客户此前要 3 个脚本、2 步（wget boot → sh boot → boot 内部再下载跑 install）。
+# 现在：一条命令到底 —— wget 本脚本到 /tmp 后 sh 执行，本段自动取源码包并 exec 到
+# 源码目录内的本脚本；源码目录内运行时自动跳过本段，直接跑原样的 6 步。
+# 幂等：已下载且完好的源码包会被复用（不重复下载、不重复建目录）；
+# 同一入口重跑只重走「引导 → 6 步」，6 步内部各自的幂等判定不变。
+HW_SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
+HW_SELF_FETCH_DONE=${HOMEWARD_SELF_FETCH_DONE:-}
+
+if [ -n "$HW_SELF_FETCH_DONE" ]; then
+    :   # 自取后的 exec 续跑：跳过本段，直接进 6 步
+elif [ -d "$PWD/scripts" ] && [ -f "$PWD/scripts/install-istoreos.sh" ]; then
+    :   # 已在源码目录内（形态 C：sh scripts/install-istoreos.sh），无需自取
+elif [ -n "$HW_SELF_DIR" ] && [ "$HW_SELF_DIR" != "." ] && \
+     { [ -f "$HW_SELF_DIR/../scripts/install-istoreos.sh" ] || \
+       [ -f "$HW_SELF_DIR/scripts/install-istoreos.sh" ]; }; then
+    :   # 本脚本就在源码目录的 scripts/ 下（绝对路径/源码内直接跑），无需自取
+else
+    echo ""
+    echo "======================================"
+    echo " 家卫 Homeward · 单入口安装（下载引导）"
+    echo "======================================"
+    echo "  本脚本不在源码目录内 —— 先自取源码包，再转入源码目录内的本脚本。"
+
+    _hw_tarball_ok() {
+        tar -tzf "$TARBALL" 2>/dev/null | grep -q "install-istoreos.sh"
+    }
+
+    if [ -s "$TARBALL" ] && _hw_tarball_ok; then
+        ok "复用已下载好的源码包 $TARBALL（不重复下载）"
+    else
+        if [ -s "$TARBALL" ]; then
+            echo "  ！ 已有压缩包不合格（下载不完整），删除后重下：$TARBALL"
+            rm -f "$TARBALL"
+        fi
+        _GOT=0
+        _URLS=""
+        for _M in $MIRRORS; do
+            _URLS="$_URLS ${_M}${SRC_URL}"
+        done
+        for _U in $_URLS "$SRC_URL"; do
+            echo "  尝试下载源：$_U"
+            if command -v curl >/dev/null 2>&1; then
+                curl -fL --connect-timeout 10 --max-time 300 --progress-bar -o "$TARBALL" "$_U" && _GOT=1
+            else
+                wget -O "$TARBALL" "$_U" && _GOT=1
+            fi
+            if [ "$_GOT" = "1" ] && [ -s "$TARBALL" ]; then
+                if [ -n "${EXPECTED_SHA256:-}" ]; then
+                    _ACTUAL=$(sha256sum "$TARBALL" 2>/dev/null | awk '{print $1}')
+                    if [ -z "$_ACTUAL" ] || [ "$_ACTUAL" != "$EXPECTED_SHA256" ]; then
+                        no "源码包 sha256 校验失败（期望 ${EXPECTED_SHA256}；实得 ${_ACTUAL:-无法计算}）"
+                        echo "    拒绝解压执行。请确认 EXPECTED_SHA256 来自可信渠道，或清空该变量后重试。"
+                        exit 1
+                    fi
+                    ok "源码包 sha256 校验通过"
+                fi
+                break
+            fi
+            _GOT=0
+            echo "  （这个源下不动，自动换下一个…）"
+        done
+        if [ "$_GOT" != "1" ] || [ ! -s "$TARBALL" ]; then
+            no "所有下载源都失败了"
+            echo "    处理（三选一）："
+            echo "    ① 稍等几分钟再重跑本脚本（可能是网络临时抖动）；"
+            echo "    ② 用手机热点给路由器联网后重跑；"
+            echo "    ③ 电脑浏览器打开 $SRC_URL"
+            echo "       手动下载后把文件拷到路由器 /tmp/hw.tar.gz，再重跑本脚本（会自动跳过下载）。"
+            exit 1
+        fi
+        ok "下载完成：$TARBALL"
+    fi
+
+    # 解压（不删源码目录 —— 删是下面第 4 步「重装」的语义，引导段不做破坏性操作）
+    _EX=0
+    _BOOT_SRC=""
+    if [ -d "$BOOTSTRAP_DIR" ] || [ -d "$DIR" ]; then
+        for _t in "$BOOTSTRAP_DIR" "$DIR" /tmp/homeward-*; do
+            if [ -e "$_t/scripts/install-istoreos.sh" ]; then
+                _EX=1
+                _BOOT_SRC="$_t"
+                break
+            fi
+        done
+    fi
+    if [ "${_EX:-0}" != "1" ]; then
+        rm -rf "$BOOTSTRAP_DIR"
+        if ! tar xzf "$TARBALL" -C /tmp 2>/dev/null; then
+            no "解压失败 —— 请删掉 $TARBALL 后重跑本脚本"
+            exit 1
+        fi
+        # 压缩包顶层目录名随发版分支变（homeward-main / homeward-1.0 等），统一改到 BOOTSTRAP_DIR，
+        # 使引导段与第 4 步「源码目录 $DIR」用同一口径
+        _TOP=$(tar tzf "$TARBALL" 2>/dev/null | head -1 | cut -d/ -f1)
+        if [ -n "$_TOP" ] && [ "$_TOP" != "$(basename "$BOOTSTRAP_DIR")" ] && \
+           [ -d "/tmp/$_TOP" ]; then
+            mv "/tmp/$_TOP" "$BOOTSTRAP_DIR"
+        fi
+        # 源码目录 = 压缩包顶层里带 scripts/install-istoreos.sh 的那个
+        _BOOT_SRC=""
+        for _t in "$BOOTSTRAP_DIR" /tmp/homeward-*; do
+            if [ -e "$_t/scripts/install-istoreos.sh" ]; then
+                _BOOT_SRC="$_t"
+                break
+            fi
+        done
+        if [ -z "$_BOOT_SRC" ]; then
+            no "解压后未找到安装脚本（包内容异常）—— 请删掉 $TARBALL 后重跑"
+            exit 1
+        fi
+        ok "解压完成：$_BOOT_SRC"
+    else
+        ok "发现已解压的源码目录 $_BOOT_SRC，跳过解压（不重复建目录）"
+    fi
+
+    echo ""
+    echo "  · 已就绪，转入源码目录内的本脚本执行原样的 6 步…"
+    HOMEWARD_SELF_FETCH_DONE=1 exec sh "$_BOOT_SRC/scripts/install-istoreos.sh"
+fi
 
 # ---------- 第 2 步：存储自检（小存储设备硬拦） ----------
 # 客户基线设备只有 1 GB 存储（2026-11-24 实测口径：镜像 191 MB + 数据 3.5 MB 起）。
